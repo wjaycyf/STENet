@@ -1,38 +1,98 @@
 import os
 import cv2
 import glob
+import hashlib
 import torch
 import random
 
 import numpy as np
 
 
-class SceneSequentialBatchSampler(torch.utils.data.Sampler):
-    def __init__(self, scene_tokens, batch_size, drop_last=False):
+class SceneMemoryLaneBatchSampler(torch.utils.data.Sampler):
+    def __init__(
+        self,
+        scene_tokens,
+        window_positions,
+        batch_size,
+        drop_last=False,
+        shuffle=True,
+        seed=0,
+    ):
         if batch_size <= 0:
             raise ValueError(f'batch_size must be positive, got {batch_size}')
+        if len(scene_tokens) != len(window_positions):
+            raise ValueError(
+                'scene_tokens and window_positions must have the same length, '
+                f'got {len(scene_tokens)} and {len(window_positions)}'
+            )
         self.batch_size = batch_size
         self.drop_last = drop_last
-        self.batches = []
+        self.shuffle = bool(shuffle)
+        self.seed = int(seed)
+        self.epoch = 0
 
         scene_to_indices = {}
-        for idx, token in enumerate(scene_tokens):
-            scene_to_indices.setdefault(token, []).append(idx)
+        for idx, (token, position) in enumerate(zip(scene_tokens, window_positions)):
+            scene_to_indices.setdefault(token, []).append((int(position), idx))
 
-        for token in sorted(scene_to_indices.keys()):
-            indices = scene_to_indices[token]
-            for i in range(0, len(indices), self.batch_size):
-                batch = indices[i:i + self.batch_size]
-                if len(batch) < self.batch_size and self.drop_last:
+        self.scenes_by_length = {}
+        self.scene_to_indices = {}
+        for token, positioned_indices in scene_to_indices.items():
+            positioned_indices.sort(key=lambda item: item[0])
+            positions = [position for position, _ in positioned_indices]
+            expected_positions = list(range(len(positioned_indices)))
+            if positions != expected_positions:
+                raise ValueError(
+                    f'scene {token!r} window positions must start from 0 and increase consecutively, '
+                    f'but got {positions}'
+                )
+            indices = [idx for _, idx in positioned_indices]
+            self.scene_to_indices[token] = indices
+            self.scenes_by_length.setdefault(len(indices), []).append(token)
+
+        for scene_length in self.scenes_by_length:
+            self.scenes_by_length[scene_length].sort()
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def _lane_groups(self):
+        rng = random.Random(self.seed + self.epoch)
+        for scene_length in sorted(self.scenes_by_length):
+            scene_tokens = list(self.scenes_by_length[scene_length])
+            if self.shuffle:
+                rng.shuffle(scene_tokens)
+            for start in range(0, len(scene_tokens), self.batch_size):
+                lane_group = scene_tokens[start:start + self.batch_size]
+                if len(lane_group) < self.batch_size and self.drop_last:
                     continue
-                self.batches.append(batch)
+                yield scene_length, lane_group
+
 
     def __iter__(self):
-        for batch in self.batches:
-            yield batch
+        for scene_length, lane_group in self._lane_groups():
+            for position in range(scene_length):
+                yield [self.scene_to_indices[token][position] for token in lane_group]
 
     def __len__(self):
-        return len(self.batches)
+        return sum(scene_length for scene_length, _ in self._lane_groups())
+
+
+class SceneSequentialBatchSampler(SceneMemoryLaneBatchSampler):
+    def __init__(self, scene_tokens, batch_size, drop_last=False):
+        scene_counts = {}
+        window_positions = []
+        for scene_token in scene_tokens:
+            position = scene_counts.get(scene_token, 0)
+            window_positions.append(position)
+            scene_counts[scene_token] = position + 1
+        super().__init__(
+            scene_tokens=scene_tokens,
+            window_positions=window_positions,
+            batch_size=batch_size,
+            drop_last=drop_last,
+            shuffle=False,
+        )
 
 
 def get_dataset(config, type):
@@ -42,11 +102,13 @@ def get_dataset(config, type):
         use_sequential_memory = getattr(config, 'memory_train_mode', 'off') == 'sequential_epoch'
         if use_sequential_memory:
             scene_batch_size = int(getattr(config, 'batch_size', 1))
-            scene_tokens = data.scene_tokens
-            batch_sampler = SceneSequentialBatchSampler(
-                scene_tokens=scene_tokens,
+            batch_sampler = SceneMemoryLaneBatchSampler(
+                scene_tokens=data.scene_tokens,
+                window_positions=data.window_positions,
                 batch_size=scene_batch_size,
                 drop_last=False,
+                shuffle=True,
+                seed=int(getattr(config, 'seed', 0)),
             )
             data_loader = torch.utils.data.DataLoader(
                 data,
@@ -78,6 +140,7 @@ class REDS_Dataset:
         self.config = config
         self.type = type
         self.num_seq = self.config.num_seq
+        self.epoch = 0
         self.return_scene_token_train = (self.type == 'train' and getattr(self.config, 'memory_train_mode', 'off') == 'sequential_epoch')
         self.return_scene_token_val = (self.type == 'val' and getattr(self.config, 'memory_eval_mode', 'off') == 'sequential')
         self.return_scene_token_test = (self.type == 'test' and getattr(self.config, 'memory_eval_mode', 'off') == 'sequential')
@@ -92,6 +155,12 @@ class REDS_Dataset:
 
         self.seq_path = self.get_seq_path(bath_path) # [[0,1,2], [1,2,3], [2,3,4]..., [98,99,100]]
         self.scene_tokens = [self.get_scene_token(paths) for paths in self.seq_path]
+        scene_window_counts = {}
+        self.window_positions = []
+        for scene_token in self.scene_tokens:
+            position = scene_window_counts.get(scene_token, 0)
+            self.window_positions.append(position)
+            scene_window_counts[scene_token] = position + 1
         self.num_data = len(self.seq_path)
 
         print(f'num {type} dataset: {self.num_data}')
@@ -115,7 +184,7 @@ class REDS_Dataset:
 
             # RAFT pseudo-GT optical flow
             flow = []
-            img_c_name = os.path.basename(lr_blur_path[self.num_seq // 2]).replace('.png', '')
+            img_c_name = os.path.basename(lr_blur_path[self.num_seq // 2]).replace('.png', '')  # 中间帧文件名
             for i in range(self.num_seq):
                 if i == self.num_seq // 2:
                     flow.append(np.zeros_like(flow[0]))
@@ -127,11 +196,30 @@ class REDS_Dataset:
             flow = np.stack(flow, axis=0)
 
         if self.type == 'train':
-            lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.get_random_patch(lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow)
-            lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.augment(lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow)
             if self.return_scene_token_train:
                 scene_token = self.get_scene_token(lr_blur_path)
-                return self.np2tensor(lr_blur_seq), self.np2tensor(hr_sharp_seq), self.np2tensor(lr_sharp_seq), self.flow2tensor(flow), scene_token
+                plan = self._sample_augmentation_plan(
+                    scene_token,
+                    image_height=lr_blur_seq.shape[1],
+                    image_width=lr_blur_seq.shape[2],
+                )
+                lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.apply_train_augmentation(
+                    lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow, plan
+                )
+                return (
+                    self.np2tensor(lr_blur_seq),
+                    self.np2tensor(hr_sharp_seq),
+                    self.np2tensor(lr_sharp_seq),
+                    self.flow2tensor(flow),
+                    scene_token,
+                    self.window_positions[idx],
+                )
+            lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.get_random_patch(
+                lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow
+            )
+            lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.augment(
+                lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow
+            )
             return self.np2tensor(lr_blur_seq), self.np2tensor(hr_sharp_seq), self.np2tensor(lr_sharp_seq), self.flow2tensor(flow)
 
         if self.type == 'val':
@@ -147,25 +235,85 @@ class REDS_Dataset:
                 return self.np2tensor(lr_blur_seq), filename, scene_token
             return self.np2tensor(lr_blur_seq), filename
 
-    def get_random_patch(self, lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow):
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def _scene_augmentation_seed(self, scene_token):
+        seed_text = f'{int(getattr(self.config, "seed", 0))}:{self.epoch}:{scene_token}'
+        digest = hashlib.sha256(seed_text.encode('utf-8')).digest()
+        return int.from_bytes(digest[:8], byteorder='big', signed=False)
+
+    def _sample_augmentation_plan(self, scene_token, image_height, image_width):
+        tp = int(self.config.patch_size)
+        ip = tp // int(self.config.scale)
+        if image_height < ip or image_width < ip:
+            raise ValueError(
+                f'LR patch {ip}x{ip} exceeds image size {image_height}x{image_width}'
+            )
+        rng = random.Random(self._scene_augmentation_seed(scene_token))
+        return {
+            'ix': rng.randrange(0, image_width - ip + 1),
+            'iy': rng.randrange(0, image_height - ip + 1),
+            'horizontal_flip': rng.random() < 0.5,
+            'vertical_flip': rng.random() < 0.5,
+        }
+
+    def apply_train_augmentation(self, lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow, plan):
+        lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow = self.get_random_patch(
+            lr_blur_seq,
+            hr_sharp_seq,
+            lr_sharp_seq,
+            flow,
+            crop_position=(plan['ix'], plan['iy']),
+        )
+        return self.augment(
+            lr_blur_seq,
+            hr_sharp_seq,
+            lr_sharp_seq,
+            flow,
+            horizontal_flip=plan['horizontal_flip'],
+            vertical_flip=plan['vertical_flip'],
+        )
+
+    def get_random_patch(self, lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow, crop_position=None):
         ih, iw, c = lr_blur_seq[0].shape
 
-        tp = self.config.patch_size
-        ip = tp // self.config.scale
-        ix = random.randrange(0, iw - ip + 1)
-        iy = random.randrange(0, ih - ip + 1)
+        tp = self.config.patch_size   # patch_size = 256
+        ip = tp // self.config.scale  # ip = 64 scale = 4
+        if crop_position is None:
+            ix = random.randrange(0, iw - ip + 1)
+            iy = random.randrange(0, ih - ip + 1)
+        else:
+            ix, iy = crop_position
+            if not (0 <= ix <= iw - ip and 0 <= iy <= ih - ip):
+                raise ValueError(
+                    f'crop position {(ix, iy)} is invalid for image {(ih, iw)} and patch {ip}'
+                )
         (tx, ty) = (self.config.scale * ix, self.config.scale * iy)
 
-        lr_blur_seq = lr_blur_seq[:, iy:iy + ip, ix:ix + ip, :]
-        hr_sharp_seq = hr_sharp_seq[:, ty:ty + tp, tx:tx + tp, :]
+        lr_blur_seq = lr_blur_seq[:, iy:iy + ip, ix:ix + ip, :]  # lr_patch = 64*64
+        hr_sharp_seq = hr_sharp_seq[:, ty:ty + tp, tx:tx + tp, :] # hr_patch = 256*256
         lr_sharp_seq = lr_sharp_seq[:, iy:iy + ip, ix:ix + ip, :]
-        flow = flow[:, iy:iy + ip, ix:ix + ip, :]
+        flow = flow[:, iy:iy + ip, ix:ix + ip, :]   # flow_patch = 64*64
 
         return lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow
 
-    def augment(self, lr_blur_seq, hr_sharp_seq, lr_sharp_seq, flow):
+    def augment(
+        self,
+        lr_blur_seq,
+        hr_sharp_seq,
+        lr_sharp_seq,
+        flow,
+        horizontal_flip=None,
+        vertical_flip=None,
+    ):
+        if horizontal_flip is None:
+            horizontal_flip = random.random() < 0.5
+        if vertical_flip is None:
+            vertical_flip = random.random() < 0.5
+
         # random horizontal flip
-        if random.random() < 0.5:
+        if horizontal_flip:
             lr_blur_seq = lr_blur_seq[:, :, ::-1, :]
             hr_sharp_seq = hr_sharp_seq[:, :, ::-1, :]
             lr_sharp_seq = lr_sharp_seq[:, :, ::-1, :]
@@ -173,7 +321,7 @@ class REDS_Dataset:
             flow[:, :, :, 0] *= -1
 
         # random vertical flip
-        if random.random() < 0.5:
+        if vertical_flip:
             lr_blur_seq = lr_blur_seq[:, ::-1, :, :]
             hr_sharp_seq = hr_sharp_seq[:, ::-1, :, :]
             lr_sharp_seq = lr_sharp_seq[:, ::-1, :, :]
@@ -202,10 +350,10 @@ class REDS_Dataset:
 
         return flow
 
-    def get_seq_path(self, bath_path):
+    def get_seq_path(self, bath_path):  # bath_path = /home/wyc/jasmine/dataset/dataset-bvsr/REDS4/train_blur_bicubic
         seq_list = []
         dir_list = glob.glob(os.path.join(bath_path, '*/*/*/*'))
-        for dir in dir_list:
+        for dir in dir_list:   # dir = /home/wyc/jasmine/dataset/dataset-bvsr/REDS4/train_blur_bicubic/train/train_blur_bicubic/X4/001
             frame_list = sorted(glob.glob(os.path.join(dir, '*.png')))
             start = (self.num_seq - 1) // 2   # num_seq = 3
             end = len(frame_list) - (self.num_seq - 1) // 2
